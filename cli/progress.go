@@ -52,16 +52,6 @@ func clearProgressLine() {
 	eraseProgressLocked()
 }
 
-// The finalizing and cleanup stages have no measurable percentage. Animate
-// those stages only on a terminal rather than inventing a progress fraction.
-func waitingProgress(label string, frame int) {
-	if !interactiveProgress {
-		return
-	}
-	frames := []string{"|", "/", "-", "\\"}
-	progressLine(fmt.Sprintf("%s  %s", compactLabel(label), frames[frame%len(frames)]), false)
-}
-
 func compactLabel(label string) string {
 	const limit = 37
 	r := []rune(label)
@@ -70,7 +60,6 @@ func compactLabel(label string) string {
 	}
 	return string(r[:13]) + "…" + string(r[len(r)-(limit-14):])
 }
-
 
 // terminalCells counts display columns, not UTF-8 bytes or runes. Wide CJK
 // and emoji glyphs commonly occupy two cells; combining marks occupy none.
@@ -196,8 +185,7 @@ func (p *progress) add(bytes int64) {
 	p.renderLocked(false)
 }
 
-// set reports server-side Google Drive bytes, not bytes sent to R2.
-// It prevents repeated status polls from inflating the total.
+// set replaces the byte count with an absolute offset.
 func (p *progress) set(bytes int64, force bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

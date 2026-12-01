@@ -17,9 +17,8 @@ const (
 // These fields are protected by outputMu, alongside activeProgressLine.
 var activeBoxLines int
 
-// A frame always consists of five physical terminal lines. Every line is
-// shorter than the PTY's reported width, including on MobaXterm: redraw can
-// move up exactly five rows without leaving wrapped status text behind.
+// Keep each physical line shorter than the PTY's reported width so redraw
+// can move up the exact number of rows without leaving wrapped text behind.
 func boxWidth(columns int) int {
 	return min(downloadBoxMaxWidth, max(6, columns-2))
 }
@@ -31,14 +30,20 @@ func boxRow(content string, width int) string {
 }
 
 func boxedDownloadRows(first, second string, columns int) []string {
+	return boxRows(columns, first, second)
+}
+
+func boxRows(columns int, contents ...string) []string {
 	w := boxWidth(columns)
-	return []string{
-		"┌" + strings.Repeat("─", w-2) + "┐",
-		boxRow(first, w),
-		"├" + strings.Repeat("─", w-2) + "┤",
-		boxRow(second, w),
-		"└" + strings.Repeat("─", w-2) + "┘",
+	rule := strings.Repeat("─", w-2)
+	rows := []string{"┌" + rule + "┐"}
+	for i, content := range contents {
+		if i > 0 {
+			rows = append(rows, "├"+rule+"┤")
+		}
+		rows = append(rows, boxRow(content, w))
 	}
+	return append(rows, "└"+rule+"┘")
 }
 
 func boxTitle(verb, label string, total int64, inside int) string {
@@ -65,9 +70,12 @@ func formatDownloadBox(label string, total int64, fraction float64, speed, eta s
 	inside := width - 4
 	name := strings.TrimPrefix(label, "Download ")
 	title := boxTitle("下载: ", name, total, inside)
+	return boxedDownloadRows(title, boxProgress("进度: ", fraction, speed, eta, inside), columns)
+}
+
+func boxProgress(prefix string, fraction float64, speed, eta string, inside int) string {
 	fraction = math.Max(0, math.Min(1, fraction))
 	percent := fmt.Sprintf("%.0f%%", fraction*100)
-	prefix := "进度: "
 	suffixes := []string{
 		"  " + percent + "  " + speed + "/s  ETA " + eta,
 		"  " + percent + "  " + speed + "/s",
@@ -96,7 +104,7 @@ func formatDownloadBox(label string, total int64, fraction float64, speed, eta s
 		}
 		status = prefix + "[" + bar + "]" + suffix
 	}
-	return boxedDownloadRows(title, status, columns)
+	return status
 }
 
 func formatElapsed(d time.Duration) string {
@@ -129,7 +137,7 @@ func formatDownloadCompleted(name string, size int64, elapsed time.Duration, col
 }
 
 // Cursor is left immediately after a newline following the bottom border.
-// Erasing and moving up five physical rows makes repeated draws in-place.
+// Erasing and moving up the previous frame makes repeated draws in-place.
 func eraseProgressLocked() {
 	if activeBoxLines != 0 {
 		fmt.Fprintf(os.Stderr, "\r\x1b[%dA\x1b[J", activeBoxLines)
@@ -142,11 +150,17 @@ func eraseProgressLocked() {
 }
 
 func drawDownloadBox(rows []string) {
+	drawProgressBox(rows, false)
+}
+
+func drawProgressBox(rows []string, finished bool) {
 	outputMu.Lock()
 	defer outputMu.Unlock()
 	eraseProgressLocked()
 	fmt.Fprintln(os.Stderr, strings.Join(rows, "\n"))
-	activeBoxLines = len(rows)
+	if !finished {
+		activeBoxLines = len(rows)
+	}
 }
 
 // A download has been checksummed and atomically published. Replace its
@@ -157,25 +171,26 @@ func downloadFinished(name string, total int64, elapsed time.Duration) {
 		report("Downloaded and verified %q (%s)", name, byteUnits(total))
 		return
 	}
-	outputMu.Lock()
-	defer outputMu.Unlock()
-	eraseProgressLocked()
-	fmt.Fprintln(os.Stderr, strings.Join(formatDownloadCompleted(name, total, elapsed, terminalColumns()), "\n"))
-	// Keep the completed box visible. The next transfer starts a fresh box.
+	drawProgressBox(formatDownloadCompleted(name, total, elapsed, terminalColumns()), true)
 }
 
-func (p *progress) drawBox(now time.Time) {
-	fraction := 1.0
+func (p *progress) metrics(now time.Time) (fraction float64, speed, eta string) {
+	fraction = 1
 	if p.total > 0 {
 		fraction = float64(p.done) / float64(p.total)
 	}
 	elapsed := max(.001, now.Sub(p.start).Seconds())
-	speed := int64(float64(max(0, p.done-p.base)) / elapsed)
-	eta := "--"
-	if speed > 0 && p.done < p.total {
-		eta = (time.Duration(float64(p.total-p.done) / float64(speed)) * time.Second).Round(time.Second).String()
+	rate := int64(float64(max(0, p.done-p.base)) / elapsed)
+	eta = "--"
+	if rate > 0 && p.done < p.total {
+		eta = (time.Duration(float64(p.total-p.done)/float64(rate)) * time.Second).Round(time.Second).String()
 	} else if p.done >= p.total {
 		eta = "0s"
 	}
-	drawDownloadBox(formatDownloadBox(p.label, p.total, fraction, byteUnits(speed), eta, terminalColumns()))
+	return fraction, byteUnits(rate), eta
+}
+
+func (p *progress) drawBox(now time.Time) {
+	fraction, speed, eta := p.metrics(now)
+	drawDownloadBox(formatDownloadBox(p.label, p.total, fraction, speed, eta, terminalColumns()))
 }

@@ -295,26 +295,31 @@ func uploadFileTask(ctx context.Context, c *client, s session, config string, fi
 			return errors.New("Drive file has changed since this task completed")
 		}
 	}
+	if err := transferUpload(ctx, c, f, before, plan, parts, slots, o.concurrency, t); err != nil {
+		if hasCode(err, "FailedAndCleaned") {
+			_ = os.Remove(checkpoint)
+		}
+		return fmt.Errorf("task %s: %w", plan.ID, err)
+	}
+	return os.Remove(checkpoint)
+}
+
+func transferUpload(ctx context.Context, c *client, f *os.File, before os.FileInfo, plan uploadPlan, parts []part, slots chan struct{}, concurrency int, t task) error {
 	route := "/tasks/" + plan.ID
-	report("%s  %s  %q", plan.ID, t.phase(), file.remote)
+	display := newUploadProgress(plan.Path, plan.Size)
 	if t.State == "open" {
-		if err := sendParts(ctx, c, f, route, plan, parts, slots, o.concurrency); err != nil {
+		if err := sendParts(ctx, c, f, route, plan, parts, slots, concurrency, display); err != nil {
 			return err
 		}
 		if err := sameSource(f, before); err != nil {
 			return err
 		}
+		display.updateTask(task{State: "sealing"})
 		if err := c.json(ctx, http.MethodPost, route+"/complete", nil, map[string]any{"parts": parts, "size": plan.Size}, &t); err != nil {
 			return err
 		}
 	}
-	if err := waitTask(ctx, c, route, file.remote, t); err != nil {
-		if hasCode(err, "FailedAndCleaned") {
-			_ = os.Remove(checkpoint)
-		}
-		return err
-	}
-	return os.Remove(checkpoint)
+	return waitTask(ctx, c, route, display, t)
 }
 
 func statRemote(ctx context.Context, c *client, p string) (entry, error) {
@@ -334,7 +339,7 @@ func verifyExisting(ctx context.Context, c *client, plan uploadPlan) (bool, erro
 	return strings.EqualFold(e.MD5, plan.MD5), nil
 }
 
-func sendParts(ctx context.Context, c *client, file *os.File, route string, plan uploadPlan, parts []part, slots chan struct{}, concurrency int) error {
+func sendParts(ctx context.Context, c *client, file *os.File, route string, plan uploadPlan, parts []part, slots chan struct{}, concurrency int, display *uploadProgress) error {
 	var existing []remotePart
 	if err := c.json(ctx, http.MethodGet, route+"/parts", nil, nil, &existing); err != nil {
 		return err
@@ -352,11 +357,8 @@ func sendParts(ctx context.Context, c *client, file *os.File, route string, plan
 		}
 		pending = append(pending, p)
 	}
-	progress := newProgress(fileLabel("R2", plan.Path), plan.Size, reused)
-	if reused > 0 {
-		report("Reusing %s of verified R2 parts for %q", byteUnits(reused), plan.Path)
-	}
-	err := parallel(ctx, concurrency, pending, func(ctx context.Context, p part) error {
+	display.startR2(reused)
+	return parallel(ctx, concurrency, pending, func(ctx context.Context, p part) error {
 		return retry(ctx, func() error {
 			if err := takeSlot(ctx, slots); err != nil {
 				return err
@@ -373,7 +375,7 @@ func sendParts(ctx context.Context, c *client, file *os.File, route string, plan
 				defer mu.Unlock()
 				if active {
 					sent += int64(n)
-					progress.add(int64(n))
+					display.addR2(int64(n))
 				}
 			}}
 			defer func() {
@@ -381,7 +383,7 @@ func sendParts(ctx context.Context, c *client, file *os.File, route string, plan
 				defer mu.Unlock()
 				active = false
 				if !confirmed {
-					progress.add(-sent)
+					display.addR2(-sent)
 				}
 			}()
 			response, err := c.request(requestCtx, http.MethodPut, route+"/parts/"+strconv.Itoa(p.PartNumber),
@@ -401,10 +403,6 @@ func sendParts(ctx context.Context, c *client, file *os.File, route string, plan
 			return nil
 		})
 	})
-	if err == nil {
-		progress.print(true)
-	}
-	return err
 }
 
 func decodePart(response *http.Response) (remotePart, error) {
@@ -418,36 +416,12 @@ func decodePart(response *http.Response) (remotePart, error) {
 	return got, nil
 }
 
-func waitTask(ctx context.Context, c *client, route, remote string, t task) error {
-	last := ""
+func waitTask(ctx context.Context, c *client, route string, display *uploadProgress, t task) error {
 	delay := 2 * time.Second
-	var drive *progress
-	driveFinished := false
 	for {
-		phase := t.phase()
-		if phase != last {
-			report("%s  %s  %q", t.ID, phase, remote)
-			last = phase
-		}
-
-		// These are Google Drive bytes reported by the Worker, not bytes
-		// uploaded to R2. Repeated polls never increment the progress.
-		if t.Size > 0 && ((t.State == "staged" && t.Transferring) ||
-			t.State == "verified" || t.State == "done") {
-			if drive == nil {
-				drive = newProgress(fileLabel("Drive", remote), t.Size, t.Offset)
-			}
-			if t.State == "verified" || t.State == "done" {
-				if !driveFinished {
-					drive.set(t.Size, true)
-					driveFinished = true
-				}
-			} else {
-				drive.set(t.Offset, false)
-			}
-		}
 		switch t.State {
 		case "done":
+			display.updateTask(t)
 			return nil
 		case "aborted":
 			if t.Error != "" {
@@ -455,9 +429,10 @@ func waitTask(ctx context.Context, c *client, route, remote string, t task) erro
 			}
 			return errors.New("upload was cancelled")
 		case "failed":
-			return fmt.Errorf("task %s failed: %s", t.ID, t.Error)
+			return fmt.Errorf("failed: %s", t.Error)
 		}
-		if err := waitForStatusPoll(ctx, delay, t, remote); err != nil {
+		display.updateTask(t)
+		if err := waitForStatusPoll(ctx, delay); err != nil {
 			return err
 		}
 		var next task
@@ -469,33 +444,13 @@ func waitTask(ctx context.Context, c *client, route, remote string, t task) erro
 	}
 }
 
-func waitForStatusPoll(ctx context.Context, delay time.Duration, t task, remote string) error {
+func waitForStatusPoll(ctx context.Context, delay time.Duration) error {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
-	waiting := t.State == "sealing" || t.State == "verified" ||
-		t.State == "aborting" || (t.State == "staged" && !t.Transferring)
-	if !interactiveProgress || !waiting {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-			return nil
-		}
-	}
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
-	label := fileLabel(t.phase(), remote)
-	waitingProgress(label, 0)
-	frame := 1
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-			return nil
-		case <-ticker.C:
-			waitingProgress(label, frame)
-			frame++
-		}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
