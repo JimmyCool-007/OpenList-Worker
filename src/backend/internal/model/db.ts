@@ -2399,7 +2399,6 @@ export async function resolvePath(virtualPath: string, envCtx?: any) {
     .replace(/\\/g, "/") // 反斜杠 -> 正斜杠
     .replace(/%5c/gi, "/") // URL 编码的反斜杠
     .replace(/%2f/gi, "/") // URL 编码的正斜杠
-    .replace(/\.{3,}/g, "..") // 多个点规范化为 ..
     .replace(/\/+/g, "/") // 多个斜杠合并为一个
 
   // 4. 检测非法字符
@@ -2428,7 +2427,8 @@ export async function resolvePath(virtualPath: string, envCtx?: any) {
   const stack: string[] = []
   for (const seg of path.split("/")) {
     if (seg === "" || seg === ".") continue
-    if (seg === "..") {
+    // 仅规范化纯点号路径段；文件名中的连续点号必须原样保留。
+    if (/^\.{2,}$/.test(seg)) {
       stack.pop()
       continue
     }

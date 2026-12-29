@@ -86,3 +86,33 @@ test("Security(C-2): windows-style root_folder_path still resolves (no regressio
     `windows root_folder_path must survive normalization, got ${resolved.physical}`,
   )
 })
+
+test("Path resolution preserves consecutive dots in file and directory names", async () => {
+  await seed("/data")
+  const names = [
+    "ZLibrary/Example, Title (Author... edition).epub",
+    "folder.../file....txt",
+    "...hidden.txt",
+    "archive....",
+    "目录.../中文 100% #1?.txt",
+  ]
+  for (const name of names) {
+    for (const path of [
+      "/x/" + name,
+      "/x/" + name.split("/").map(encodeURIComponent).join("/"),
+    ]) {
+      const resolved = await resolvePath(path)
+      assert.equal(resolved.cleanPath, "/x/" + name)
+      assert.equal(resolved.physical, "/data/" + name)
+    }
+  }
+})
+
+test("Security(C-2): standalone dot-only segments remain traversal segments", async () => {
+  await seed("/data")
+  for (const dots of ["..", "...", "....", "%2e%2e%2e", "%252e%252e%252e"]) {
+    const resolved = await resolvePath("/x/sub/" + dots + "/file.txt")
+    assert.equal(resolved.physical, "/data/file.txt")
+    await assertContained("/x/" + dots + "/etc/passwd", "/data")
+  }
+})
